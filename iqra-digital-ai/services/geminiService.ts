@@ -1,0 +1,523 @@
+
+import { GoogleGenAI, GenerateContentResponse, Modality } from "@google/genai";
+
+// 1. VEO 3 VIDEO API KEY (Dedicated Key - Primary)
+const VEO_API_KEY = "sk-pFrHF8BmJ4211326YwBza89f8C2Gy";
+
+// 2. QUBRID AI API KEY (For Text, Chat, Coding - GPT-OSS 120B)
+const QUBRID_API_KEY = "k_03151eeb82af.UU2Mgm-pzc2JOU0M7IQTwmkPqoEXI5WazWdvH9jq7lbiTbIvb3XhGg";
+const QUBRID_ENDPOINT = "https://api.qubrid.com/api/v1/qubridai/chat/completions";
+
+// 3. PDF LAYER API KEY
+const PDF_LAYER_KEY = "4f210e20fb417da67bb765dbd53af4dd";
+
+// --- CLIENT HELPERS ---
+const getGeminiClient = () => {
+  if (!process.env.API_KEY) {
+    console.warn("API_KEY not found in environment variables.");
+    return null;
+  }
+  return new GoogleGenAI({ apiKey: process.env.API_KEY });
+};
+
+// --- QUBRID API HANDLER (TEXT/CHAT) ---
+const callQubridAI = async (prompt: string, systemInstruction?: string, model: string = "gpt-oss-120b") => {
+  try {
+    const response = await fetch(QUBRID_ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${QUBRID_API_KEY}`
+      },
+      body: JSON.stringify({
+        model: model,
+        messages: [
+          { role: "system", content: systemInstruction || "You are a helpful AI assistant." },
+          { role: "user", content: prompt }
+        ],
+        max_tokens: 3500, 
+        temperature: 0.7,
+        stream: false
+      })
+    });
+
+    if (!response.ok) {
+      throw new Error(`Qubrid API Error: ${response.statusText}`);
+    }
+
+    const data = await response.json();
+    return data.choices?.[0]?.message?.content || null;
+  } catch (error) {
+    console.warn("Qubrid API failed, falling back...", error);
+    return null;
+  }
+};
+
+// --- MAIN TEXT GENERATION (Hybrid: Qubrid -> Gemini -> Mock) ---
+export const generateText = async (
+  prompt: string, 
+  systemInstruction?: string,
+  modelName: string = 'gemini-3-flash-preview'
+): Promise<string> => {
+  
+  if (QUBRID_API_KEY) {
+    const qubridResponse = await callQubridAI(prompt, systemInstruction);
+    if (qubridResponse) {
+      return qubridResponse;
+    }
+  }
+
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const response: GenerateContentResponse = await ai.models.generateContent({
+        model: modelName,
+        contents: prompt,
+        config: { systemInstruction: systemInstruction }
+      });
+      return response.text || "No response generated.";
+    } catch (error) {
+      console.error("Gemini API Error:", error);
+    }
+  }
+
+  console.warn("All APIs failed. Using Mock Service.");
+  return mockGenerate(prompt, modelName);
+};
+
+// --- MULTIMODAL ANALYSIS (IMAGES) ---
+export const analyzeImageContent = async (base64Image: string, prompt: string): Promise<string> => {
+    const ai = getGeminiClient();
+    if (!ai) return "AI Service Unavailable";
+
+    try {
+        const response = await ai.models.generateContent({
+            model: 'gemini-3-flash-preview', 
+            contents: {
+                parts: [
+                    { inlineData: { mimeType: 'image/jpeg', data: base64Image.split(',')[1] } },
+                    { text: prompt }
+                ]
+            }
+        });
+        return response.text || "Could not analyze image.";
+    } catch (error) {
+        console.error("Image Analysis Error:", error);
+        return "Failed to analyze image content.";
+    }
+};
+
+// --- PDF HTML CONTENT GENERATOR (FOR PDFLAYER) ---
+export const generatePDFHtml = async (
+    title: string,
+    topic: string, 
+    instructions: string, 
+    style: string, 
+    language: string,
+    imageBase64: string | null,
+    numPages: string = "1 Page"
+): Promise<string> => {
+    
+    const brandingName = "Iqra Digital AI";
+    const watermarkText = "Iqra Digital AI • 7% Billing Tax";
+
+    const systemPrompt = `You are an Expert Document Designer & HTML Architect.
+    Your task is to generate a professional, print-ready HTML5 string that will be converted to PDF via API.
+    
+    CRITICAL RULES:
+    1. Output ONLY raw HTML. Do not wrap in markdown blocks like \`\`\`html.
+    2. Use inline CSS for EVERYTHING. External stylesheets might not load.
+    3. Font: Use standard web safe fonts like 'Helvetica', 'Arial', sans-serif.
+    4. Language: ${language}.
+    5. Style: ${style}.
+    6. Title: "${title}" should be the main H1.
+    7. Length & Formatting: The user requested a document of approximately **${numPages}**.
+       - You MUST generate enough unique, high-quality content to fill this length.
+       - **CRITICAL**: To split pages, you MUST insert exactly this code where a page break should occur: <div style="page-break-after: always; height: 1px; width: 100%;"></div>
+    
+    STRUCTURE REQUIREMENTS:
+    - Use a container div with max-width: 100%.
+    - **Header**: Document Title "${title}" (Left), Date (Right).
+    - **Footer**: "Generated by ${brandingName}" centered at the bottom of every page/section.
+    - **Watermark**: The system will inject a fixed watermark. Ensure your content has a transparent background so the watermark is visible.
+    
+    CONTENT:
+    - Topic: "${topic}"
+    - Instructions: "${instructions}"
+    
+    IMAGE PLACEHOLDER:
+    - If user provided an image, insert <img src="--IMAGE-PLACEHOLDER--" style="display:block; max-width:100%; margin: 20px auto; border-radius: 4px;" /> in the most logical place.
+    
+    Generate the complete HTML string now.`;
+
+    const userPrompt = `Create a ${style} PDF document layout titled "${title}" with a target length of ${numPages}.`;
+    
+    let htmlContent = await generateText(userPrompt, systemPrompt);
+
+    // Clean up potential markdown
+    htmlContent = htmlContent.replace(/```html/g, '').replace(/```/g, '').trim();
+
+    // INJECT WATERMARK CSS & ELEMENT
+    // position: fixed in print media repeats on every page
+    const watermarkCSS = `
+    <style>
+      @page { margin: 2cm; }
+      body { margin: 0; padding: 0; background: white; -webkit-print-color-adjust: exact; }
+      .watermark-container {
+        position: fixed;
+        top: 50%;
+        left: 50%;
+        width: 100%;
+        text-align: center;
+        transform: translate(-50%, -50%) rotate(-45deg);
+        z-index: -9999;
+        pointer-events: none;
+        opacity: 0.15;
+      }
+      .watermark-text {
+        font-size: 60px;
+        font-family: sans-serif;
+        font-weight: bold;
+        color: #000;
+        text-transform: uppercase;
+        filter: blur(1px);
+      }
+    </style>
+    <div class="watermark-container">
+      <div class="watermark-text">${watermarkText}</div>
+    </div>
+    `;
+
+    // Prepend CSS to head or body if no head
+    if (htmlContent.includes('<head>')) {
+        htmlContent = htmlContent.replace('</head>', `${watermarkCSS}</head>`);
+    } else {
+        htmlContent = watermarkCSS + htmlContent;
+    }
+
+    // Inject Image or Remove Placeholder
+    if (imageBase64) {
+        htmlContent = htmlContent.replace('--IMAGE-PLACEHOLDER--', imageBase64);
+    } else {
+        htmlContent = htmlContent.replace(/<img[^>]*--IMAGE-PLACEHOLDER--[^>]*>/g, '');
+    }
+
+    return htmlContent;
+};
+
+// --- PDFLAYER API CALL (SECURE HANDLER STUB) ---
+export const generateRealPdfFromLayer = async (htmlContent: string, options: any = {}): Promise<Blob | null> => {
+    try {
+        const formData = new FormData();
+        formData.append('document_html', htmlContent);
+        formData.append('test', '1'); // Remove in production
+        
+        // Dynamic Options
+        formData.append('page_size', options.pageSize || 'A4');
+        formData.append('orientation', options.orientation || 'Portrait');
+        formData.append('margin_top', '20');
+        formData.append('margin_bottom', '20');
+        formData.append('margin_left', '20');
+        formData.append('margin_right', '20');
+        formData.append('no_backgrounds', '0'); // Ensure colors/images print
+
+        // Using HTTPS for better compatibility
+        const response = await fetch(`https://api.pdflayer.com/api/convert?access_key=${PDF_LAYER_KEY}`, {
+            method: 'POST',
+            body: formData
+        });
+
+        if (!response.ok) {
+            throw new Error(`PDFLayer API Error: ${response.statusText}`);
+        }
+
+        return await response.blob();
+    } catch (error) {
+        console.error("PDF Generation failed:", error);
+        return null;
+    }
+};
+
+// --- SMART PDF CONTENT GENERATOR (Legacy Text Only) ---
+export const generateSmartPDFContent = async (
+    topic: string, 
+    instructions: string, 
+    style: string, 
+    pages: string,
+    language: string
+): Promise<string> => {
+    return generateText(`Topic: ${topic}\nInstructions: ${instructions}`, `Generate ${style} text in ${language}.`);
+};
+
+// --- AUDIO UTILS ---
+const pcmToWavBlobUrl = (base64: string, sampleRate: number = 24000): string => {
+  try {
+    const binaryString = atob(base64);
+    const len = binaryString.length;
+    const buffer = new ArrayBuffer(len);
+    const view = new DataView(buffer);
+    for (let i = 0; i < len; i++) {
+      view.setUint8(i, binaryString.charCodeAt(i));
+    }
+
+    const numChannels = 1;
+    const bitsPerSample = 16;
+    const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+    const blockAlign = (numChannels * bitsPerSample) / 8;
+    const dataSize = len;
+
+    const header = new ArrayBuffer(44);
+    const hView = new DataView(header);
+
+    const writeStr = (offset: number, str: string) => {
+        for (let i = 0; i < str.length; i++) hView.setUint8(offset + i, str.charCodeAt(i));
+    };
+
+    writeStr(0, 'RIFF');
+    hView.setUint32(4, 36 + dataSize, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    hView.setUint32(16, 16, true);
+    hView.setUint16(20, 1, true);
+    hView.setUint16(22, numChannels, true);
+    hView.setUint32(24, sampleRate, true);
+    hView.setUint32(28, byteRate, true);
+    hView.setUint16(32, blockAlign, true);
+    hView.setUint16(34, bitsPerSample, true);
+    writeStr(36, 'data');
+    hView.setUint32(40, dataSize, true);
+
+    const blob = new Blob([header, buffer], { type: 'audio/wav' });
+    return URL.createObjectURL(blob);
+  } catch (e) {
+    console.error("WAV conversion error", e);
+    return '';
+  }
+};
+
+// --- REAL SPEECH GENERATION (TTS) ---
+export const generateRealSpeech = async (text: string, voiceName: string = 'Puck'): Promise<string | null> => {
+  const ai = getGeminiClient();
+  if (!ai) return null;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-2.5-flash-preview-tts',
+      contents: {
+        parts: [{ text: text }]
+      },
+      config: {
+        responseModalities: [Modality.AUDIO],
+        speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: voiceName
+              }
+            }
+        }
+      }
+    });
+
+    const audioPart = response.candidates?.[0]?.content?.parts?.[0];
+    if (audioPart && audioPart.inlineData && audioPart.inlineData.data) {
+        return pcmToWavBlobUrl(audioPart.inlineData.data, 24000);
+    }
+    return null;
+  } catch (error) {
+    console.error("Speech Gen Error:", error);
+    return null;
+  }
+};
+
+// --- VEO 3 VIDEO GENERATION (Smart Fallback) ---
+export const generateVideo = async (
+  prompt: string,
+  inputImageBase64?: string | null
+): Promise<string | null> => {
+  
+  // Internal helper to run generation with a specific client and key
+  const runGeneration = async (client: GoogleGenAI, apiKeyForFetch: string) => {
+    let operation;
+    const model = 'veo-3.1-fast-generate-preview';
+    const config = {
+       numberOfVideos: 1,
+       resolution: '720p',
+       aspectRatio: '16:9'
+    };
+
+    if (inputImageBase64) {
+      // Image to Video
+      const base64Data = inputImageBase64.split(',')[1];
+      operation = await client.models.generateVideos({
+        model: model,
+        prompt: prompt || "Cinematic motion",
+        image: {
+          imageBytes: base64Data,
+          mimeType: 'image/png' 
+        },
+        config: config
+      });
+    } else {
+      // Text to Video
+      operation = await client.models.generateVideos({
+        model: model,
+        prompt: prompt,
+        config: config
+      });
+    }
+
+    console.log("Video generation started (Veo 3.1)...");
+    while (!operation.done) {
+      await new Promise(resolve => setTimeout(resolve, 5000)); // Poll every 5s
+      operation = await client.operations.getVideosOperation({operation: operation});
+      console.log("Polling Veo status...");
+    }
+
+    const videoUri = operation.response?.generatedVideos?.[0]?.video?.uri;
+    if (!videoUri) throw new Error("Video generation completed but no URI returned.");
+
+    // Fetch the Video Blob using the correct API Key
+    const response = await fetch(`${videoUri}&key=${apiKeyForFetch}`);
+    if (!response.ok) throw new Error("Failed to download generated video.");
+    
+    const blob = await response.blob();
+    return URL.createObjectURL(blob);
+  };
+
+  // 1. Attempt with System Key (VEO_API_KEY)
+  try {
+    const ai = new GoogleGenAI({ apiKey: VEO_API_KEY });
+    return await runGeneration(ai, VEO_API_KEY);
+
+  } catch (error: any) {
+    console.warn("System Veo Key encountered error:", error);
+
+    // 2. Check for Quota (429) or Auth Errors to trigger fallback
+    const isQuotaError = error.message?.includes('429') || error.message?.includes('RESOURCE_EXHAUSTED') || error.toString().includes('429');
+
+    if (isQuotaError) {
+        console.log("System quota exceeded. Switching to User API Key fallback...");
+        
+        const win = window as any;
+        if (win.aistudio) {
+            try {
+                // Ensure a user key is selected
+                const hasKey = await win.aistudio.hasSelectedApiKey();
+                if (!hasKey) {
+                    await win.aistudio.openSelectKey();
+                }
+                
+                // Retry with the user's environment key
+                // process.env.API_KEY is populated by the environment after selection
+                if (process.env.API_KEY) {
+                    const userAi = new GoogleGenAI({ apiKey: process.env.API_KEY });
+                    return await runGeneration(userAi, process.env.API_KEY);
+                }
+            } catch (fallbackError) {
+                console.error("Fallback generation failed:", fallbackError);
+                throw new Error("System limits reached. Please select a valid API Key to continue.");
+            }
+        }
+    }
+    
+    // If not a quota error or fallback failed, rethrow
+    throw error;
+  }
+};
+
+// --- IMAGE GENERATION (REAL + FALLBACK) ---
+export const generateImagePrompt = async (userInput: string, inputImageBase64?: string | null): Promise<string> => {
+    const ai = getGeminiClient();
+    
+    // 1. Try Real Image Generation
+    if (ai) {
+      try {
+        const parts: any[] = [];
+        
+        // If an input image is provided (Image-to-Image), add it to parts
+        if (inputImageBase64) {
+           parts.push({
+             inlineData: {
+               mimeType: 'image/jpeg', // Assuming jpeg/png
+               data: inputImageBase64.split(',')[1] // Remove data:image/png;base64 prefix
+             }
+           });
+           
+           // If editing, prioritize the instruction
+           if (!userInput) userInput = "Enhance this image";
+        }
+
+        parts.push({ text: userInput });
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-2.5-flash-image',
+          contents: {
+            parts: parts,
+          },
+        });
+        
+        const responseParts = response.candidates?.[0]?.content?.parts || [];
+        for (const part of responseParts) {
+          if (part.inlineData) {
+            return `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`;
+          }
+        }
+      } catch (error) {
+        console.warn("Real Image Gen failed, falling back to Unsplash:", error);
+      }
+    }
+
+    // 2. Unsplash Fallback
+    const keywords = userInput
+        .replace('Tool: Text to Image', '')
+        .replace(/image|picture|photo|generate|create|style|quality|ratio|Image Description/gi, '')
+        .split('\n')
+        .join(' ')
+        .replace(/[^\w\s]/gi, '')
+        .trim()
+        .split(' ')
+        .slice(0, 4) 
+        .join(',');
+
+    return `https://source.unsplash.com/800x600/?${encodeURIComponent(keywords)}`;
+};
+
+// --- SPECIFIC WRAPPERS ---
+
+export const generateIslamicGuidance = async (query: string): Promise<string> => {
+  return generateText(query, "You are a respectful Islamic Scholar. Provide answers based on Quran and Sunnah with references.");
+};
+
+export const generateCode = async (description: string, language: string): Promise<string> => {
+  const systemPrompt = `You are a Senior Principal Software Engineer and Architect.
+  Your task is to generate PRODUCTION-READY, ERROR-FREE, and COMPLETE code in ${language}.
+  
+  RULES:
+  1. Do NOT use placeholders like "/* ... logic here ... */". Write the FULL logic.
+  2. Handle edge cases, errors, and imports correctly.
+  3. Ensure the code is clean, well-commented, and optimized.
+  4. If the code is long, write the complete version. Do not cut it short.
+  5. Output ONLY the code, no markdown wrappers like \`\`\`${language} (the UI handles that).
+  6. If multiple files are needed, merge them conceptually or provide the main file with clear comments.
+  
+  Focus on: Scalability, Security, and Performance.`;
+
+  return generateText(`Task: ${description}`, systemPrompt);
+};
+
+// --- MOCK SIMULATION SERVICE (Ultimate Fallback) ---
+const mockGenerate = async (prompt: string, model: string): Promise<string> => {
+  const p = prompt.toLowerCase();
+  
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      if (p.includes("islamic") || p.includes("quran")) {
+        resolve(`**Islamic Guidance (Offline Mode):**\n\nBased on general knowledge, patience (Sabr) is highly rewarded.`);
+      } else if (p.includes("code")) {
+        resolve(`// Code simulation (Offline)\nconsole.log("Please check internet connection for real code generation");`);
+      } else {
+        resolve(`**System:**\nUnable to connect to AI services. Please check your internet connection or API credits.`);
+      }
+    }, 1500);
+  });
+};
